@@ -21,7 +21,7 @@ import streamlit as st
 # Configuração da página
 # ----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="BANKA Mailer",
+    page_title="TFMC Mailer",
     page_icon="📮",
     layout="centered",
 )
