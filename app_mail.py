@@ -4,8 +4,7 @@ Mailer pessoal — envio de emails via Streamlit (Gmail SMTP).
 Destinatário fixo: pedroparrini1@gmail.com, com opção de incluir outro email em cópia.
 Anexos vão direto no email (limite de 25 MB do Gmail).
 
-Credenciais: lidas de st.secrets se existirem (.streamlit/secrets.toml ou
-Secrets no Streamlit Cloud); caso contrário, usa os valores definidos abaixo.
+Remetente: Gmail pessoal, autenticado com app password (definida abaixo).
 """
 
 import io
@@ -27,15 +26,13 @@ st.set_page_config(page_title="Mailer", layout="centered")
 DESTINATARIO = "pedroparrini1@gmail.com"
 GMAIL_LIMIT_MB = 25
 GMAIL_LIMIT_BYTES = GMAIL_LIMIT_MB * 1024 * 1024
+SMTP_HOST = "smtp.gmail.com"
+PORTAS = (465, 587)  # tenta SSL direto; se o Gmail derrubar, tenta STARTTLS
 
-EMAIL_ORIGEM = "pedro.parrini@equityrio.com.br"
-SENHA_APP = "upvz ljbh zszn kipb"
-
-try:
-    EMAIL_ORIGEM = st.secrets["gmail"]["email"]
-    SENHA_APP = st.secrets["gmail"]["app_password"]
-except (KeyError, FileNotFoundError):
-    pass
+# Conta que ENVIA os emails (pode ser a mesma do destinatário)
+EMAIL_ORIGEM = "pedroparrini1@gmail.com"
+# App password de 16 letras gerada em myaccount.google.com/apppasswords
+SENHA_APP = "zocmjmbgjwxnnvwd"
 
 # ----------------------------------------------------------------------------
 # Utilitários
@@ -95,11 +92,77 @@ def montar_mensagem(
     return msg
 
 
-def enviar_email(msg: EmailMessage, remetente: str, senha: str):
-    contexto = ssl.create_default_context()
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=contexto, timeout=60) as server:
-        server.login(remetente, senha)
-        server.send_message(msg)
+def _conectar(porta: int, etapas: list, timeout: int = 30) -> smtplib.SMTP:
+    """Abre a conexão com o Gmail e registra em `etapas` o passo em andamento."""
+    ctx = ssl.create_default_context()
+    etapas.append("conectar")
+    if porta == 465:
+        server = smtplib.SMTP_SSL(SMTP_HOST, 465, context=ctx, timeout=timeout)
+    else:
+        server = smtplib.SMTP(SMTP_HOST, 587, timeout=timeout)
+        etapas.append("starttls")
+        server.ehlo()
+        server.starttls(context=ctx)
+    etapas.append("ehlo")
+    server.ehlo()
+    return server
+
+
+def _fechar(server):
+    if server is None:
+        return
+    try:
+        server.quit()
+    except Exception:
+        try:
+            server.close()
+        except Exception:
+            pass
+
+
+def enviar_email(msg: EmailMessage, remetente: str, senha: str) -> int:
+    """Envia o email. Se a conexão cair ANTES do login, tenta a outra porta.
+    (Nunca reenvia depois do login, para não duplicar o email.)"""
+    ultimo_erro = None
+    for porta in PORTAS:
+        server = None
+        try:
+            server = _conectar(porta, [])
+            server.login(remetente, senha)
+        except smtplib.SMTPAuthenticationError:
+            _fechar(server)
+            raise
+        except OSError as exc:  # inclui SMTPServerDisconnected, timeout, recusa
+            _fechar(server)
+            ultimo_erro = exc
+            continue
+        try:
+            server.send_message(msg)
+        finally:
+            _fechar(server)
+        return porta
+    raise ultimo_erro
+
+
+def diagnosticar(remetente: str, senha: str):
+    """Testa conexão + login (sem enviar nada) nas duas portas."""
+    resultados = []
+    for porta in PORTAS:
+        etapas = []
+        server = None
+        try:
+            server = _conectar(porta, etapas)
+            etapas.append("login")
+            server.login(remetente, senha)
+            resultados.append((porta, True, "Conexão e login OK"))
+        except Exception as exc:
+            etapa = etapas[-1] if etapas else "conectar"
+            resultados.append(
+                (porta, False, f"Falhou na etapa '{etapa}': {type(exc).__name__}: {exc}")
+            )
+        finally:
+            _fechar(server)
+    return resultados
 
 
 # ----------------------------------------------------------------------------
@@ -108,8 +171,8 @@ def enviar_email(msg: EmailMessage, remetente: str, senha: str):
 st.title("Enviar email")
 st.caption(f"Para: {DESTINATARIO}")
 
-if not EMAIL_ORIGEM or not SENHA_APP:
-    st.error("Credenciais não configuradas. Defina email e app password no código ou em st.secrets.")
+if not EMAIL_ORIGEM or not SENHA_APP or SENHA_APP.startswith("COLE_AQUI"):
+    st.error("Credenciais não configuradas. Preencha EMAIL_ORIGEM e SENHA_APP no código.")
     st.stop()
 
 with st.form("form_email", clear_on_submit=False):
@@ -169,13 +232,20 @@ if enviado:
                 enviar_email(msg, EMAIL_ORIGEM, SENHA_APP)
         except smtplib.SMTPAuthenticationError:
             st.error(
-                "Falha de autenticação no Gmail. Verifique o email e o app password "
-                "(gerado em myaccount.google.com/apppasswords, com verificação em 2 etapas ativa)."
+                "Falha de autenticação no Gmail. Confira EMAIL_ORIGEM e SENHA_APP no código "
+                "(app password gerada em myaccount.google.com/apppasswords, com verificação "
+                "em 2 etapas ativa)."
+            )
+        except smtplib.SMTPServerDisconnected:
+            st.error(
+                "O Gmail encerrou a conexão sem resposta (nas portas 465 e 587). "
+                "Normalmente é conta bloqueada/suspensa, app password revogada ou o IP "
+                "do servidor bloqueado. Use o diagnóstico abaixo."
             )
         except smtplib.SMTPRecipientsRefused:
             st.error("O servidor recusou os destinatários.")
         except Exception as exc:
-            st.error(f"Erro ao enviar: {exc}")
+            st.error(f"Erro ao enviar: {type(exc).__name__}: {exc}")
         else:
             destino = DESTINATARIO + (f" (cc: {cc})" if cc else "")
             if arquivos:
@@ -185,3 +255,13 @@ if enviado:
                 )
             else:
                 st.success(f"Email enviado para {destino}.")
+
+# ----------------------------------------------------------------------------
+# Diagnóstico (não envia email; só testa conexão e login)
+# ----------------------------------------------------------------------------
+with st.expander("Diagnóstico de conexão"):
+    st.caption(f"Remetente configurado: {EMAIL_ORIGEM}")
+    if st.button("Testar conexão com o Gmail"):
+        with st.spinner("Testando portas 465 e 587..."):
+            for porta, ok, detalhe in diagnosticar(EMAIL_ORIGEM, SENHA_APP):
+                (st.success if ok else st.error)(f"Porta {porta}: {detalhe}")
